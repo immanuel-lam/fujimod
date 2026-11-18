@@ -66,6 +66,20 @@ impl Inputs {
         Ok(())
     }
 
+    /// Set one external XP5 GPIO input level and return the devices the caller
+    /// must wake with `Board::inputs_changed`. For callers that hold the board
+    /// borrowed, for example a run loop that changes a pin at a guest time.
+    pub fn gpio_set(&self, port: usize, pin: usize, high: bool) -> Result<&[usize], String> {
+        if port >= 20 || pin >= 16 {
+            return Err("XP5 GPIO input is outside the declared pin range".into());
+        }
+        self.pins
+            .lock()
+            .map_err(|_| "XP5 GPIO pins poisoned")?
+            .set_input(port, pin, high);
+        Ok(&self.gpio_devices)
+    }
+
     pub fn gpio_level(&self, port: usize, pin: usize) -> Result<bool, String> {
         if port >= 20 || pin >= 16 {
             return Err("XP5 GPIO input is outside the declared pin range".into());

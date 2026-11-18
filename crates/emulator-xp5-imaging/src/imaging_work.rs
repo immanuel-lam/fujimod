@@ -124,7 +124,10 @@ impl Work {
             if address == 0 || address & 7 != 0 {
                 return Err("MOVDC output DMA requires a nonzero 8-byte-aligned address".into());
             }
-            fujimod_emulator_imaging::frame::paint(cx, address, width, height, self.state.r(0xd0), luma)?;
+            let stride = self.state.r(0xd0);
+            if !fujimod_emulator_imaging::frame::paint_scene(cx, address, width, height, stride, self.state.frames)? {
+                fujimod_emulator_imaging::frame::paint(cx, address, width, height, stride, luma)?;
+            }
         } else {
             // Half-size packed422: consume the actual programmed input. The
             // supported horizontal filter uses the normalized seven-tap

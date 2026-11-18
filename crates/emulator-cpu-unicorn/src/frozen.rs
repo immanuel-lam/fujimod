@@ -39,6 +39,10 @@ pub(super) fn check(core:Identity,address:u64,bytes:usize)->Result<(),String> {
     }
     Ok(())
 }
+/// Every currently mapped external backing of one core (frozen or not).
+pub(super) fn backings(core:Identity)->Vec<(usize,usize)> {
+    MAPPINGS.lock().unwrap().iter().filter(|m|m.core==core && m.mapped).map(|m|(m.pointer,m.bytes)).collect()
+}
 pub(super) fn any(core:Identity)->bool {MAPPINGS.lock().unwrap().iter().any(|m|m.core==core && m.frozen)}
 pub(super) struct Reservation { id:u64, committed:bool }
 impl Reservation { pub(super) fn id(&self)->u64 {self.id} pub(super) fn commit(mut self) {self.committed=true;} }

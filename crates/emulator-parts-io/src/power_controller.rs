@@ -126,6 +126,51 @@ impl PowerController {
                 self.latch_rtc();
             }
             self.reply = self.register(command);
+            // Local experiment input: XT5_PC_REG="REG=VALUE@FROM_MS-TO_MS,..."
+            // (hex or decimal) overrides a register read inside a guest-time window.
+            static OVERRIDES: std::sync::OnceLock<Vec<(u8, u16, u64, u64)>> = std::sync::OnceLock::new();
+            let overrides = OVERRIDES.get_or_init(|| {
+                let number = |t: &str| {
+                    let t = t.trim();
+                    match t.strip_prefix("0x") {
+                        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                        None => t.parse().ok(),
+                    }
+                };
+                std::env::var("XT5_PC_REG")
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(|item| {
+                        let (register, rest) = item.split_once('=')?;
+                        let (value, window) = rest.split_once('@')?;
+                        let (from, to) = window.split_once('-')?;
+                        Some((number(register)? as u8, number(value)? as u16, number(from)?, number(to)?))
+                    })
+                    .collect()
+            });
+            if !write {
+                let ms = self.now_ns / 1_000_000;
+                for &(register, value, from, to) in overrides {
+                    if register == command & 0x7f && (from..to).contains(&ms) {
+                        self.reply = value;
+                    }
+                }
+            }
+            if !write && std::env::var_os("XT5_PC_LOG").is_some() {
+                // Local debug aid: read histogram of the register file.
+                static READS: std::sync::Mutex<([u64; 128], u64)> =
+                    std::sync::Mutex::new(([0; 128], 0));
+                let mut reads = READS.lock().unwrap();
+                reads.0[(command & 0x7f) as usize] += 1;
+                reads.1 += 1;
+                if reads.1 % 50 == 0 {
+                    let list = (0..128)
+                        .filter(|&r| reads.0[r] != 0)
+                        .map(|r| format!("{r:#x}:{}", reads.0[r]))
+                        .collect::<Vec<_>>();
+                    eprintln!("power-controller reads: {}", list.join(" "));
+                }
+            }
         }
         let response = match n {
             0 => command,

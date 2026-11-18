@@ -74,6 +74,8 @@ struct Args {
     watch: Vec<u64>,
     pokes: Vec<(u64, u32)>,
     gpio_inputs: Vec<(usize, usize, bool)>,
+    /// (guest ms, port, pin, level): GPIO input changes applied during the run.
+    gpio_timed: Vec<(u64, usize, usize, bool)>,
     frames_dir: Option<PathBuf>,
     policy: Option<String>,
     dumps: Vec<(u64, usize)>,
@@ -127,6 +129,7 @@ fn args() -> Result<Args, String> {
         watch: vec![],
         pokes: vec![],
         gpio_inputs: vec![],
+        gpio_timed: vec![],
         frames_dir: None,
         policy: None,
         dumps: vec![],
@@ -251,7 +254,13 @@ fn args() -> Result<Args, String> {
                 for item in value()?.split(',') {
                     let (pp, level) = item.split_once('=').ok_or("--gpio PORT:PIN=0|1")?;
                     let (port, pin) = pp.split_once(':').ok_or("--gpio PORT:PIN=0|1")?;
-                    out.gpio_inputs.push((port.parse().map_err(|_| "bad GPIO port")?, pin.parse().map_err(|_| "bad GPIO pin")?, level == "1"));
+                    let port: usize = port.parse().map_err(|_| "bad GPIO port")?;
+                    let pin: usize = pin.parse().map_err(|_| "bad GPIO pin")?;
+                    // LEVEL@MS applies the level at that absolute guest millisecond.
+                    match level.split_once('@') {
+                        Some((level, at)) => out.gpio_timed.push((parse_u64(at)?, port, pin, level == "1")),
+                        None => out.gpio_inputs.push((port, pin, level == "1")),
+                    }
                 }
             }
             "--poke" => {
@@ -443,7 +452,10 @@ fn run() -> Result<(), String> {
     // 0xfb400000): the stock setup writes 16-bit PHY registers and DMA-copies
     // the PHY IMEM/DMEM firmware to 0xfb0a0000/0xfb4a0000. Back it with RAM
     // up to the mailbox pages at +0x1a0000, which stay bring-up stub windows.
-    if matches!(args.start.as_str(), "stage0" | "sdcard") {
+    // The running firmware also uses it: a shutter half press copies 0x10000
+    // bytes from 0x10c0800 to 0xfb4a0000 (XDMAC lane 1). XT5_NO_PHY_RAM=1
+    // restores the old map, which snapshots made before this change need.
+    if matches!(args.start.as_str(), "stage0" | "sdcard") || std::env::var_os("XT5_NO_PHY_RAM").is_none() {
         for base in [0xfb00_0000u64, 0xfb40_0000] {
             graph.ram.push(factory::Ram { base, size: 0x1a_0000 });
         }
@@ -542,7 +554,23 @@ fn run() -> Result<(), String> {
             // configurations/emulator/xt5-431/run.json adc block samples.
             let mut samples = vec![toml_int(2713)];
             samples.extend(std::iter::repeat_n(toml_int(4095), 14));
-            w.options.entry("samples").or_insert(toml::Value::Array(samples));
+            // XT5_ADC="CHANNEL=SAMPLE,..." sets idle samples. Channel 3 is the
+            // drive dial (bands from the configuration store: HDR 3813..4095,
+            // S 3195..3812, CL 2595..3194, CH 2007..2594, BKT 1425..2006,
+            // ADV 843..1424, panorama 100..842). The default 4095 selects HDR.
+            if let Ok(spec) = std::env::var("XT5_ADC") {
+                for item in spec.split(',') {
+                    let (channel, sample) = item.split_once('=').ok_or("XT5_ADC CHANNEL=SAMPLE")?;
+                    let channel: usize = channel.parse().map_err(|_| "bad ADC channel")?;
+                    let sample: i64 = sample.parse().map_err(|_| "bad ADC sample")?;
+                    *samples.get_mut(channel).ok_or("ADC channel out of range")? = toml_int(sample);
+                }
+            }
+            if std::env::var_os("XT5_ADC").is_some() {
+                w.options.insert("samples".into(), toml::Value::Array(samples));
+            } else {
+                w.options.entry("samples").or_insert(toml::Value::Array(samples));
+            }
         }
         if w.kind == "pl022" {
             // Line 99 follows the upstream XP5 fixture; the X-T5 wire's parts are unknown.
@@ -604,6 +632,20 @@ fn run() -> Result<(), String> {
                 "feedback".into(),
                 toml::Value::try_from(json!([{"port": 4, "register": 0, "bit": 4,
                                               "input_port": 4, "input_pin": 4}]))
+                .map_err(|e| e.to_string())?,
+            );
+        }
+        if w.kind == "gpio" && !w.options.contains_key("input_irqs") {
+            // Shutter half press (S1) and full press (S2): GPIO 0/0 and 0/1,
+            // active low. The key scanner (table 0x1c09ca8 rows 1 and 2, kind 4)
+            // does not poll them for a press; it registers interrupt records 1
+            // and 2 of table 0x18ea918 (interrupt ids 0x74 and 0x75) and its
+            // handler 0x140789c emits the key event. Polling only sees the release.
+            w.options.insert(
+                "input_irqs".into(),
+                toml::Value::try_from(json!([
+                    {"port": 0, "pin": 0, "line": 116, "active_high": false},
+                    {"port": 0, "pin": 1, "line": 117, "active_high": false}]))
                 .map_err(|e| e.to_string())?,
             );
         }
@@ -870,11 +912,17 @@ fn run() -> Result<(), String> {
         }
     }
 
-    if !args.watch.is_empty() {
-        let mut w = args.watch.clone();
-        w.sort_unstable();
-        w.dedup();
-        board.watch_pcs(&w)?;
+    // XT5_WATCH_AFTER_MS=N arms the --watch program counters only after N ms of
+    // guest time, so the log shows the first hit after an event (a key press)
+    // and not an earlier one.
+    let watch_after_ms: u64 = std::env::var("XT5_WATCH_AFTER_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut watch_armed = false;
+    let mut watch_list = args.watch.clone();
+    watch_list.sort_unstable();
+    watch_list.dedup();
+    if !watch_list.is_empty() && watch_after_ms == 0 {
+        board.watch_pcs(&watch_list)?;
+        watch_armed = true;
     }
     if !args.watch_ranges.is_empty() {
         board.transaction_watch_begin(args.watch_ranges.clone(), args.trace_limit)?;
@@ -884,6 +932,8 @@ fn run() -> Result<(), String> {
         board.observe_transactions(Some(args.trace_limit));
         tracing = true;
     }
+    let mut gpio_timed = args.gpio_timed.clone();
+    gpio_timed.sort_unstable();
     let cores = 5usize;
     let started = Instant::now();
     let mut ran = 0u64;
@@ -899,6 +949,21 @@ fn run() -> Result<(), String> {
             break;
         }
         ran += step;
+        while let Some(&(at_ms, port, pin, high)) = gpio_timed.first() {
+            if board.now() < at_ms * 1_000_000 {
+                break;
+            }
+            gpio_timed.remove(0);
+            for &device in inputs.gpio_set(port, pin, high)? {
+                board.inputs_changed(device)?;
+            }
+            eprintln!("gpio input {port}:{pin} = {} at t={}", high as u8, board.now());
+        }
+        if !watch_armed && !watch_list.is_empty() && board.now() >= watch_after_ms * 1_000_000 {
+            board.watch_pcs(&watch_list)?;
+            watch_armed = true;
+            eprintln!("watching from t={}", board.now());
+        }
         if !tracing && args.watch_ranges.is_empty() && args.trace.is_some() && board.now() >= args.trace_after_ms * 1_000_000 {
             board.observe_transactions(Some(args.trace_limit));
             tracing = true;

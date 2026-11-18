@@ -414,6 +414,12 @@ impl Device for Pair {
                         self.state.channels[lane].control &= !(ENABLE | SOFTWARE);
                         self.state.channels[lane].started = false;
                         self.routing.lock().unwrap().enabled[lane] = false;
+                        let c = &self.state.channels[lane];
+                        let request = self.routing.lock().unwrap().requests[lane];
+                        let e = format!(
+                            "{e}; lane={lane} request={request} control={:#x} source={:#x} destination={:#x} remaining={:#x}",
+                            c.control, c.source, c.destination, c.remaining
+                        );
                         cx.unsupported(e);
                     }
                 }

@@ -239,8 +239,13 @@ impl Device for Gpio {
         if pins.ports.len() != 20 {
             return Err("GPIO checkpoint needs 20 ports".into());
         }
-        let previous: Vec<bool> = serde_json::from_value(v["previous"].clone())
+        let mut previous: Vec<bool> = serde_json::from_value(v["previous"].clone())
             .map_err(|e| format!("GPIO input checkpoint: {e}"))?;
+        if previous.is_empty() && !self.input_irqs.is_empty() {
+            // A checkpoint saved before any interrupt route was declared:
+            // start the routes deasserted, as a new device does.
+            previous = self.input_irqs.iter().map(|irq| !irq.active_high).collect();
+        }
         if previous.len() != self.input_irqs.len() {
             return Err("GPIO interrupt wiring differs".into());
         }

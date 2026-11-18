@@ -968,6 +968,15 @@ impl Cpu for Core {
         }
         self.stop()
     }
+    /// Local addition: pointer-mapped backings are external and recorded by
+    /// the mapping policy. Memory from `map_zeroed` is private to the engine
+    /// and is not part of this list.
+    fn checkpoint_backings(&self) -> Result<Vec<(NonNull<u8>, usize)>, String> {
+        Ok(frozen::backings(self.identity)
+            .into_iter()
+            .filter_map(|(pointer, bytes)| Some((NonNull::new(pointer as *mut u8)?, bytes)))
+            .collect())
+    }
     fn snapshot(&self, _previous: Option<&dyn Snapshot>) -> Result<Box<dyn Snapshot>, String> {
         if self.tlbi_owner.get().is_some() {
             return Err("Attached Cortex-A7 snapshots require whole-owner coordination".into());

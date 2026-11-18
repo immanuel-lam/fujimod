@@ -173,7 +173,9 @@ impl Device for Adc {
     fn restore(&mut self, value: &Value) -> Result<(), String> {
         let state: State = serde_json::from_value(value["state"].clone())
             .map_err(|error| format!("invalid ADC state: {error}"))?;
-        if let Some(samples) = value.get("samples") {
+        // XT5_ADC set: the run declares its own external samples (dial and
+        // switch positions), which a checkpoint must not replace.
+        if let Some(samples) = value.get("samples").filter(|_| std::env::var_os("XT5_ADC").is_none()) {
             let samples: Vec<u16> =
                 serde_json::from_value(samples.clone()).map_err(|error| format!("invalid ADC samples: {error}"))?;
             self.samples.replace(&samples)?;

@@ -715,7 +715,16 @@ pub trait Cpu {
         if self.features().shared_physical_maps {
             self.memory_written(physical, bytes)?;
         }
-        self.invalidate_code(None)
+        // Discard only the translations of the written range. A full flush here
+        // makes every DMA write (one per live-view frame) retranslate all code.
+        // Only for identity-mapped application DRAM: companion-core RAM is
+        // executed at another address, so it keeps the full flush.
+        let end = physical.saturating_add(bytes as u64);
+        if end <= 0xf000_0000 {
+            self.invalidate_code(Some((physical, end)))
+        } else {
+            self.invalidate_code(None)
+        }
     }
     fn memory_regions(&self) -> Result<Vec<MemoryRegion>, String>;
     /// # Safety

@@ -111,3 +111,116 @@ mod tests {
         assert!(half_422(&bytes, 8, 2, Some([0, 0, 0, 0])).is_err());
     }
 }
+
+/// Local virtual-scene source for the X-T5 bring-up runner. `XT5_SCENE=bars`
+/// paints colour bars with a moving marker; `XT5_SCENE=<file.bmp>` paints an
+/// uncompressed 24/32-bit BMP scaled (nearest) to the output. Layout matches
+/// [`paint`]: Y0,Y1,Cb,Cr per pixel pair. Returns false when no scene is set.
+pub fn paint_scene(
+    cx: &mut Cx<'_>,
+    address: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    frame: u64,
+) -> Result<bool, String> {
+    use std::sync::OnceLock;
+    enum Scene {
+        Bars,
+        Picture { width: usize, height: usize, rgb: Vec<u8> },
+    }
+    static SCENE: OnceLock<Option<Scene>> = OnceLock::new();
+    let scene = SCENE.get_or_init(|| {
+        let name = std::env::var("XT5_SCENE").ok()?;
+        if name == "bars" {
+            return Some(Scene::Bars);
+        }
+        let b = std::fs::read(&name).ok()?;
+        let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        if b.len() < 54 || &b[..2] != b"BM" || u32at(30) != 0 && u32at(30) != 3 {
+            eprintln!("XT5_SCENE: {name} is not an uncompressed BMP");
+            return None;
+        }
+        let (offset, w, h) = (u32at(10) as usize, u32at(18) as i32, u32at(22) as i32);
+        let bytes = usize::from(u16::from_le_bytes([b[28], b[29]])) / 8;
+        if w <= 0 || h == 0 || !(3..=4).contains(&bytes) {
+            return None;
+        }
+        let (w, rows) = (w as usize, h.unsigned_abs() as usize);
+        let row = (w * bytes).div_ceil(4) * 4;
+        if b.len() < offset + row * rows {
+            return None;
+        }
+        let mut rgb = Vec::with_capacity(w * rows * 3);
+        for y in 0..rows {
+            let line = if h > 0 { rows - 1 - y } else { y };
+            for x in 0..w {
+                let p = offset + line * row + x * bytes;
+                rgb.extend_from_slice(&[b[p + 2], b[p + 1], b[p]]);
+            }
+        }
+        eprintln!("XT5_SCENE: {name} {w}x{rows}");
+        Some(Scene::Picture { width: w, height: rows, rgb })
+    });
+    let Some(scene) = scene else { return Ok(false) };
+    if width == 0
+        || width & 1 != 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || stride < width * 2
+        || u64::from(stride) * u64::from(height) > 32 * 1024 * 1024
+    {
+        return Err("scene geometry exceeds modeled bounds".into());
+    }
+    const BARS: [[u8; 3]; 8] = [
+        [235, 235, 235],
+        [235, 235, 16],
+        [16, 235, 235],
+        [16, 235, 16],
+        [235, 16, 235],
+        [235, 16, 16],
+        [16, 16, 235],
+        [16, 16, 16],
+    ];
+    let (w, h) = (width as usize, height as usize);
+    let marker = (frame as usize * 8) % w;
+    let pixel = |x: usize, y: usize| -> [u8; 3] {
+        match scene {
+            Scene::Bars => {
+                if x.abs_diff(marker) < 8 {
+                    [235, 235, 235]
+                } else if y > h * 3 / 4 {
+                    let v = (16 + x * 219 / w) as u8;
+                    [v, v, v]
+                } else {
+                    BARS[x * 8 / w]
+                }
+            }
+            Scene::Picture { width, height, rgb } => {
+                let p = ((y * height / h) * width + x * width / w) * 3;
+                [rgb[p], rgb[p + 1], rgb[p + 2]]
+            }
+        }
+    };
+    let yuv = |[r, g, b]: [u8; 3]| -> [i32; 3] {
+        let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+        [
+            16 + (66 * r + 129 * g + 25 * b + 128) / 256,
+            128 + (-38 * r - 74 * g + 112 * b + 128) / 256,
+            128 + (112 * r - 94 * g - 18 * b + 128) / 256,
+        ]
+    };
+    let mut row = vec![0u8; w * 2];
+    for y in 0..h {
+        for pair in 0..w / 2 {
+            let (a, b) = (yuv(pixel(pair * 2, y)), yuv(pixel(pair * 2 + 1, y)));
+            row[pair * 4] = a[0].clamp(16, 235) as u8;
+            row[pair * 4 + 1] = b[0].clamp(16, 235) as u8;
+            row[pair * 4 + 2] = ((a[1] + b[1]) / 2).clamp(16, 240) as u8;
+            row[pair * 4 + 3] = ((a[2] + b[2]) / 2).clamp(16, 240) as u8;
+        }
+        cx.ram_write(address + y as u64 * u64::from(stride), &row)?;
+    }
+    Ok(true)
+}

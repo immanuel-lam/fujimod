@@ -161,19 +161,52 @@ impl Checkpoint {
             .sum()
     }
 }
+/// Local, opt-in (XT5_JSON_CHECKPOINT=1) fallback for device models without
+/// an exact checkpoint: the diagnostic `save()` JSON is stored and handed back
+/// to `restore()`. Not exact; a model whose `save()` omits state resumes with
+/// that state at its construction value.
+const JSON_FALLBACK_KIND: &str = "json-fallback";
+fn json_fallback() -> bool {
+    std::env::var_os("XT5_JSON_CHECKPOINT").is_some()
+}
+fn device_checkpoint(
+    device: &dyn fujimod_emulator_devices::Device,
+) -> Result<fujimod_emulator_devices::checkpoint::Checkpoint, String> {
+    match device.checkpoint() {
+        Err(_) if json_fallback() => fujimod_emulator_devices::checkpoint::Checkpoint::encode(
+            JSON_FALLBACK_KIND,
+            &serde_json::to_string(&device.save()).map_err(|e| e.to_string())?,
+        ),
+        other => other,
+    }
+}
+fn fallback_json(
+    saved: &fujimod_emulator_devices::checkpoint::Checkpoint,
+) -> Option<Result<serde_json::Value, String>> {
+    if !json_fallback() {
+        return None;
+    }
+    let text: String = saved.decode(JSON_FALLBACK_KIND).ok()?;
+    Some(serde_json::from_str(&text).map_err(|e| e.to_string()))
+}
 impl Bus {
     pub(super) fn checkpoint(&self, previous: Option<&Checkpoint>) -> Result<Checkpoint, String> {
         if !self.pending_pcs.is_empty() {
             return Err("keyframe requires completed discovery PC recording".into());
+        }
+        if std::env::var_os("XT5_CHECKPOINT_AUDIT").is_some() {
+            for (id, node) in self.windows.iter().enumerate() {
+                if let Err(e) = node.device.checkpoint() {
+                    eprintln!("checkpoint audit: device {id} ({}): {e}", node.device.name());
+                }
+            }
         }
         let devices = self
             .windows
             .iter()
             .enumerate()
             .map(|(id, node)| {
-                let mut state = node
-                    .device
-                    .checkpoint()
+                let mut state = device_checkpoint(&*node.device)
                     .map_err(|e| format!("device {id} ({}): {e}", node.device.name()))?;
                 if let Some(old) = previous.and_then(|p| p.devices.get(id)) {
                     state.share_unchanged(old);
@@ -217,6 +250,9 @@ impl Bus {
             return Err("keyframe device graph differs".into());
         }
         for (id, (node, state)) in self.windows.iter().zip(&saved.devices).enumerate() {
+            if fallback_json(state).is_some() {
+                continue;
+            }
             node.device
                 .validate_checkpoint(state)
                 .map_err(|e| format!("device {id} ({}): {e}", node.device.name()))?;
@@ -226,6 +262,13 @@ impl Bus {
     pub(super) fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
         self.validate_checkpoint(saved)?;
         for (node, state) in self.windows.iter_mut().zip(&saved.devices) {
+            if let Some(value) = fallback_json(state) {
+                let value = value?;
+                node.device
+                    .restore(&value)
+                    .map_err(|e| format!("{} (json fallback): {e}", node.device.name()))?;
+                continue;
+            }
             node.device.restore_checkpoint(state)?;
         }
         self.mode = saved.mode;

@@ -84,6 +84,11 @@ pub struct Input {
     frames: u64,
     deadline: Option<u64>,
     frame_completion: bool,
+    /// ff946140..ff94617c: sixteen read/write words. X-T5 2c718cc/2c718f0 ..
+    /// 2c71d7c/2c71da0 write and read each one whole; the REC task keeps
+    /// input-engine state there (3040cd4 word 0, 3041e9c word 15).
+    #[serde(default)]
+    state_words: [u32; 16],
 }
 impl Device for Input {
     fn name(&self) -> &'static str {
@@ -100,6 +105,14 @@ impl Device for Input {
             0 => u64::from(self.ready || self.generation == 0),
             4 => u64::from(self.running),
             0x10c => u64::from(self.pending),
+            // Word 15 is a status word. 3030610 treats "word 0 bit 0 clear and
+            // word 15 bit 31 set" as idle; 303ddd0 clears bit 0 to stop the
+            // engine and the REC task then waits for idle (2ff7930 in 2ffac88).
+            // Inferred: bit 31 follows the run bit with no modelled delay.
+            0x17c => u64::from(self.state_words[0] & 1 == 0) << 31,
+            0x140..=0x178 if offset & 3 == 0 => {
+                u64::from(self.state_words[((offset - 0x140) / 4) as usize])
+            }
             _ => {
                 cx.unmodeled();
                 0
@@ -131,6 +144,8 @@ impl Device for Input {
             // 318bc5c clears every pending cause by writing sixteen zero flags.
             self.pending &= value as u32 & 0xffff;
             cx.set_irq(229, self.pending != 0);
+        } else if size == 4 && (0x140..=0x17c).contains(&offset) && offset & 3 == 0 {
+            self.state_words[((offset - 0x140) / 4) as usize] = value as u32;
         } else {
             cx.unmodeled();
         }

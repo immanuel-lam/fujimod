@@ -101,7 +101,13 @@ impl Device for Adc {
             return Err("ADC checkpoint sample exceeds 12-bit range".into());
         }
         self.input.restore(&v["input"])?;
+        let samples = self.state.samples;
         self.state = state;
+        // XT5_ADC set: the run declares its own external idle samples (dial and
+        // switch positions); a checkpoint must not replace them.
+        if std::env::var_os("XT5_ADC").is_some() {
+            self.state.samples = samples;
+        }
         Ok(())
     }
 }
