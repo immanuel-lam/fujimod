@@ -54,6 +54,11 @@ the XP5 Cortex-M4. The XP5 Cortex-A53s use the selected board engine. Pass
 `--cpu-backend unicorn` to select Unicorn for the cores that would use Dynarmic.
 The native JIT build needs the recursive Git submodules,
 CMake, Ninja, and Boost headers. `--no-default-features` builds the CLI with Unicorn.
+Without Homebrew, any header-only Boost works: set `BOOST_ROOT` to its prefix,
+for example one made with `micromamba create -p PREFIX -c conda-forge libboost-headers`.
+A checkout whose Dynarmic submodule is empty can only build the Unicorn CLI, and
+on macOS that leaves the XP5 Cortex-M4 on Unicorn, which makes a Hypervisor
+X-T5 boot roughly ten times slower.
 A named snapshot keeps its saved CPU backend when the launch leaves backend
 selection to the emulator.
 Every emulator change follows [program-independent emulation](crates/emulator/PROGRAM_INDEPENDENCE.md):
