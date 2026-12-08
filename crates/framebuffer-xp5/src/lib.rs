@@ -247,6 +247,13 @@ impl Decoder<'_> {
                     self.bank,
                 ));
             }
+            if std::env::var_os("FUJIMOD_OSD_DEBUG").is_some() {
+                messages.push(format!(
+                    "PICTURE-DEBUG bank{} group{n} address={:#x} source={source_width}x{source_height} \
+                     crop={sx},{sy}+{sw}x{sh} work={wx},{wy}+{ww}x{wh}",
+                    self.bank, words.address
+                ));
+            }
             planes.push(Plane {
                 address: words.address,
                 stride: words.stride,
