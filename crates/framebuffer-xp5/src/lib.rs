@@ -356,6 +356,13 @@ impl Decoder<'_> {
                         }
                         rows.push(row);
                     }
+                    if std::env::var_os("FUJIMOD_OSD_DEBUG").is_some() {
+                        let nonzero = (0..height as usize).filter(|y| table[y * 2] | table[y * 2 + 1] != 0).count();
+                        messages.push(format!(
+                            "OSD-DEBUG bank{} plane{n} ctrl={ctrl:#x} primary={address:#x} secondary={secondary:#x} src={width}x{height} work={wx},{wy}+{ww}x{wh} q={qx:#x},{qy:#x} rows={nonzero}",
+                            self.bank
+                        ));
+                    }
                     if malformed != 0 {
                         messages.push(format!("display bank{} OSD RLE plane {address:#x}: {malformed} malformed rows", self.bank));
                     }

@@ -220,6 +220,12 @@ impl Decompressor {
         cx.ram_bytes(primary, primary_bytes)?;
         cx.ram_bytes(secondary, secondary_bytes)?;
         let (pixels, header) = codec.encode(primary, width, height, &pixels)?;
+        if std::env::var_os("FUJIMOD_OSD_DEBUG").is_some() {
+            let rows = header.chunks(2).filter(|c| c.iter().any(|b| *b != 0)).count();
+            cx.log(&format!(
+                "OSD-DEBUG convert {width}x{height} source={source:#x} primary={primary:#x} secondary={secondary:#x} nonempty_rows={rows}"
+            ));
+        }
         if header.len() != secondary_bytes || pixels.len() != primary_bytes {
             return Err("OSD transport output extent mismatch".into());
         }

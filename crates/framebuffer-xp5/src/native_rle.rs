@@ -118,18 +118,27 @@ pub struct Decoded {
     pub rows: Vec<Vec<u8>>,
 }
 impl Decoded {
+    /// Bytes at `address..address + n` as linear BGRA rows at `stride`
+    /// (scanout may read many rows in one transfer); padding reads as 0.
     pub fn read(&self, address: u64, n: usize) -> Option<Vec<u8>> {
         let end = self.base + self.stride as u64 * self.rows.len() as u64;
         if address < self.base || address >= end {
             return None;
         }
-        let o = address - self.base;
-        let (y, x) = ((o / self.stride as u64) as usize, (o % self.stride as u64) as usize);
-        let row = &self.rows[y];
         let mut out = vec![0u8; n];
-        if x < row.len() {
-            let m = n.min(row.len() - x);
-            out[..m].copy_from_slice(&row[x..x + m]);
+        let mut at = (address - self.base) as usize;
+        let mut done = 0;
+        let stride = self.stride as usize;
+        while done < n && at / stride < self.rows.len() {
+            let (y, x) = (at / stride, at % stride);
+            let take = (stride - x).min(n - done);
+            let row = &self.rows[y];
+            if x < row.len() {
+                let m = take.min(row.len() - x);
+                out[done..done + m].copy_from_slice(&row[x..x + m]);
+            }
+            done += take;
+            at += take;
         }
         Some(out)
     }
@@ -172,5 +181,8 @@ mod tests {
         assert_eq!(d.read(0x1040, 4).unwrap(), vec![2; 4]);
         assert_eq!(d.read(0x1004, 8).unwrap(), vec![1, 1, 1, 1, 0, 0, 0, 0]);
         assert!(d.read(0x1080, 4).is_none());
+        let both = d.read(0x1000, 128).unwrap();
+        assert_eq!(&both[..8], &[1; 8]);
+        assert_eq!(&both[64..72], &[2; 8]);
     }
 }
