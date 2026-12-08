@@ -48,8 +48,10 @@ fn encode_row(px: &[u8], mask: u8, out: &mut Vec<u8>) {
 }
 
 /// Encodes a linear BGRA pixmap (`width * 4` bytes per row). Returns the
-/// primary plane (rows at `stride(width)`) and the u16 row table. A row with
-/// no visible pixel is empty (count 0), as stock leaves most rows. A row whose
+/// primary plane (rows at `stride(width)`) and the u16 row table. Transparent
+/// pixels encode as color 0; a blank 960-pixel row is 20 bytes of runs, as the
+/// camera's converter writes it (research/xt5-431/display.md, camera-verified
+/// tables `20, 20, ...`). Painters also accept count 0 as an empty row. A row whose
 /// runs would not fit its stride is encoded with coarser color (the hardware
 /// result for such rows is unmeasured); the count of such rows is returned.
 pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
@@ -65,9 +67,6 @@ pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<(Vec<u8>, Vec<u8
     let mut row = Vec::with_capacity(s + RUN_BYTES);
     for y in 0..height as usize {
         let px = &pixels[y * row_in..(y + 1) * row_in];
-        if px.chunks_exact(4).all(|p| p[3] == 0) {
-            continue;
-        }
         let mut fitted = false;
         for mask in [0xff, 0xfe, 0xfc, 0xf8, 0xf0, 0xe0, 0xc0, 0x80, 0x00] {
             row.clear();
@@ -159,9 +158,11 @@ mod tests {
         let (primary, table, coarse) = encode(w, h, &px).unwrap();
         assert_eq!(coarse, 0);
         let counts: Vec<u16> = table.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        // 256 + 44 white, 1 red, 299 transparent (256 + 43).
-        assert_eq!(counts, vec![0, 25, 0, 0]);
+        // Blank rows: 256 + 256 + 88 transparent. Row 1: 256 + 44 white, 1 red,
+        // 299 transparent (256 + 43).
+        assert_eq!(counts, vec![15, 25, 15, 15]);
         let s = stride(w) as usize;
+        assert_eq!(&primary[..15], &[0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 87]);
         assert_eq!(&primary[s..s + 5], &[0xd0, 255, 255, 255, 255]);
         let mut row = vec![0u8; (w * 4) as usize];
         assert!(decode_row(&primary[s..s + 25], w, &mut row));
