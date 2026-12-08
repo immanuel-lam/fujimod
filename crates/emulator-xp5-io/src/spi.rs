@@ -373,16 +373,14 @@ impl Spi {
         let route = self
             .part_route(part)
             .ok_or_else(|| format!("SPI controller {:#x} has no {part} part", self.base))?;
+        if self.state.alert.is_some_and(|pending| pending != line) {
+            return Err("one SPI controller drives one alert line".into());
+        }
         let before = self.attachments[route].endpoint.input_bits(register)?;
         self.set_part_input(part, register, mask, value)?;
         let changed = self.attachments[route].endpoint.input_bits(register)? != before;
         if changed {
-            match self.state.alert {
-                Some(pending) if pending != line => {
-                    return Err("one SPI controller drives one alert line".into());
-                }
-                _ => self.state.alert = Some(line),
-            }
+            self.state.alert = Some(line);
         }
         Ok(changed)
     }
@@ -847,6 +845,7 @@ mod tests {
         assert!(spi.set_part_input_alerting("flash", 0x0e, 0xffff, 1, 121).is_err());
         assert!(spi.set_part_input_alerting("power-controller", 0x0e, 0xffff, 0x4041, 122).is_ok());
         assert!(spi.set_part_input_alerting("power-controller", 0x0e, 0xffff, 0x8041, 121).is_err());
+        assert_eq!(spi.status_value(0, 0x0e).unwrap(), 0x4041, "a refused change leaves the input");
     }
     #[test]
     fn physical_selects_route_calibration_writes_and_power_packets_without_caller_knowledge() {
