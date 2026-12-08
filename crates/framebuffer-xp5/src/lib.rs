@@ -1,5 +1,6 @@
 //! XP5 display DMA geometry. Emulator encoding is explicit and never inferred on hardware.
 pub mod emulator_codec;
+pub mod native_rle;
 use fujimod_framebuffer::raster::{Alpha, PixelOrder, Plane};
 use serde::Deserialize;
 
@@ -140,8 +141,18 @@ impl Decoder<'_> {
     }
     pub fn planes(
         &self,
-        mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, String>,
+        read: impl FnMut(u64, usize) -> Result<Vec<u8>, String>,
     ) -> Result<(Vec<Plane>, Vec<String>), String> {
+        self.planes_decoded(read).map(|(p, m, _)| (p, m))
+    }
+    /// Like `planes`, plus the native run-length OSD planes decoded to BGRA.
+    /// Scanout reads a returned plane's rows from its `Decoded` (same
+    /// addresses) instead of guest memory.
+    pub fn planes_decoded(
+        &self,
+        mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, String>,
+    ) -> Result<(Vec<Plane>, Vec<String>, Vec<native_rle::Decoded>), String> {
+        let mut decoded = Vec::new();
         if self.bank > 1 || self.regs.len() < REGISTER_BYTES / 4 {
             return Err("XP5 display register snapshot is truncated".into());
         }
@@ -319,9 +330,57 @@ impl Decoder<'_> {
                 }
                 let secondary = ((self.r(a + 8) & 7) as u64) << 32 | self.r(a + 12) as u64;
                 let header = read(secondary, emulator_codec::HEADER_BYTES)?;
-                // Newly allocated planes can be enabled before the first
-                // converter completion. They have no published image yet.
-                if header.iter().all(|b| *b == 0) {
+                if !header.starts_with(emulator_codec::MAGIC) {
+                    // Native run-length plane (stock's converter output, and
+                    // what card painters edit): u16 row counts at secondary,
+                    // runs at primary. Geometry is the descriptor's +18
+                    // source dimensions; +24 holds the Q12 ratios.
+                    let (width, height) = (sx, sy);
+                    let (qx, qy) = (sw, sh);
+                    if width == 0 || height == 0 || width > 4095 || height > 4095 || qx == 0 || qy == 0 {
+                        return Err("OSD RLE source dimensions/sampling ratios invalid".into());
+                    }
+                    let stride = native_rle::stride(width);
+                    let table = read(secondary, height as usize * 2)?;
+                    let mut rows = Vec::with_capacity(height as usize);
+                    let mut malformed = 0;
+                    for y in 0..height as usize {
+                        let count = u16::from_le_bytes([table[y * 2], table[y * 2 + 1]]) as usize;
+                        let mut row = vec![0u8; width as usize * 4];
+                        if count != 0 {
+                            let n = count.min(stride as usize);
+                            let runs = read(address + (y as u64) * stride as u64, n)?;
+                            if !native_rle::decode_row(&runs, width, &mut row) || count > stride as usize {
+                                malformed += 1;
+                            }
+                        }
+                        rows.push(row);
+                    }
+                    if malformed != 0 {
+                        messages.push(format!("display bank{} OSD RLE plane {address:#x}: {malformed} malformed rows", self.bank));
+                    }
+                    decoded.push(native_rle::Decoded { base: address, stride, width, rows });
+                    let sw = ((ww - 1) * qx / 4096) + 1;
+                    let sh = ((wh - 1) * qy / 4096) + 1;
+                    if sw > width || sh > height {
+                        return Err("OSD source rectangle exceeds RLE plane".into());
+                    }
+                    planes.push(Plane {
+                        address,
+                        stride,
+                        source_x: 0,
+                        source_y: 0,
+                        source_width: sw,
+                        source_height: sh,
+                        sampling: Some([qx, qy]),
+                        work_x: wx,
+                        work_y: wy,
+                        work_width: ww,
+                        work_height: wh,
+                        order: PixelOrder::Bgra,
+                        alpha: Alpha::Straight,
+                        plane_alpha: 255,
+                    });
                     continue;
                 }
                 if ctrl & 1 == 0 {
@@ -375,7 +434,7 @@ impl Decoder<'_> {
                 plane_alpha: 255,
             });
         }
-        Ok((planes, messages))
+        Ok((planes, messages, decoded))
     }
 }
 

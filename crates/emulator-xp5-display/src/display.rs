@@ -184,7 +184,7 @@ impl Display {
                 )
             }),
         };
-        let (planes, messages) = decoder.planes(|a, n| cx.ram_bytes(a, n))?;
+        let (planes, messages, decoded) = decoder.planes_decoded(|a, n| cx.ram_bytes(a, n))?;
         for message in messages {
             cx.log(&message);
         }
@@ -217,7 +217,20 @@ impl Display {
         }
         let captured = planes
             .into_iter()
-            .map(|p| raster::capture_into(|a, row| cx.ram_read(a, row), p, width, height))
+            .map(|p| {
+                raster::capture_into(
+                    |a, row| match decoded.iter().find_map(|d| d.read(a, row.len())) {
+                        Some(bytes) => {
+                            row.copy_from_slice(&bytes);
+                            Ok(())
+                        }
+                        None => cx.ram_read(a, row),
+                    },
+                    p,
+                    width,
+                    height,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         if self
             .input

@@ -5,15 +5,22 @@
 /// A selected output transport. This never chooses command timing or reads
 /// CPU state; the controller owns the source/destination DMA and interrupts.
 pub trait OsdCodec: Send {
+    /// Bytes of the linear source pixmap the converter reads.
     fn pixel_bytes(&self, width: u32, height: u32) -> Result<usize, String>;
-    fn secondary_bytes(&self) -> usize;
+    /// Bytes the converter writes at the primary address.
+    fn primary_bytes(&self, width: u32, height: u32) -> Result<usize, String> {
+        self.pixel_bytes(width, height)
+    }
+    /// Bytes the converter writes at the secondary address.
+    fn secondary_bytes(&self, width: u32, height: u32) -> usize;
+    /// The primary and secondary plane contents for one conversion.
     fn encode(
         &self,
         primary: u64,
         width: u32,
         height: u32,
         pixels: &[u8],
-    ) -> Result<Vec<u8>, String>;
+    ) -> Result<(Vec<u8>, Vec<u8>), String>;
 }
 use crate::{Cx, Device};
 use serde::{Deserialize, Serialize};
@@ -190,7 +197,8 @@ impl Decompressor {
             .as_ref()
             .ok_or("OSD output transport is not selected")?;
         let pixel_bytes = codec.pixel_bytes(width, height)?;
-        let secondary_bytes = codec.secondary_bytes();
+        let primary_bytes = codec.primary_bytes(width, height)?;
+        let secondary_bytes = codec.secondary_bytes(width, height);
         let high = *self.high.lock().unwrap();
         let source = s.regs[19] as u64 | (high[0] as u64) << 32;
         let primary = s.regs[20] as u64 | (high[1] as u64) << 32;
@@ -199,7 +207,7 @@ impl Decompressor {
             return Err("null OSD DMA address".into());
         }
         let primary_end = primary
-            .checked_add(pixel_bytes as u64)
+            .checked_add(primary_bytes as u64)
             .ok_or("OSD primary extent overflow")?;
         let secondary_end = secondary
             .checked_add(secondary_bytes as u64)
@@ -209,10 +217,10 @@ impl Decompressor {
         }
         let pixels = cx.ram_bytes(source, pixel_bytes)?;
         // Check both destinations before scheduling, without touching bytes.
-        cx.ram_bytes(primary, pixel_bytes)?;
+        cx.ram_bytes(primary, primary_bytes)?;
         cx.ram_bytes(secondary, secondary_bytes)?;
-        let header = codec.encode(primary, width, height, &pixels)?;
-        if header.len() != secondary_bytes {
+        let (pixels, header) = codec.encode(primary, width, height, &pixels)?;
+        if header.len() != secondary_bytes || pixels.len() != primary_bytes {
             return Err("OSD transport output extent mismatch".into());
         }
         let due = cx

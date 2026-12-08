@@ -24,10 +24,15 @@ struct Entry {
     /// Guest milliseconds after the run starts; the code must not have run yet.
     at_ms: u64,
     reason: String,
+    /// Diagnostic state forcing: write without checking the original bytes
+    /// (original_hex is then only documentation and may be empty).
+    #[serde(default)]
+    unchecked: bool,
 }
 
 pub(crate) struct Patch {
     address: u64,
+    unchecked: bool,
     original: Vec<u8>,
     patched: Vec<u8>,
     at_ms: u64,
@@ -109,8 +114,8 @@ fn load(path: &Path, allowed: &[Range<u64>]) -> Result<Vec<Patch>, String> {
         .map(|entry| {
             let original = bytes(&entry.original_hex)?;
             let patched = bytes(&entry.patched_hex)?;
-            if original.is_empty()
-                || original.len() != patched.len()
+            if patched.is_empty()
+                || (!entry.unchecked && (original.is_empty() || original.len() != patched.len()))
                 || entry.reason.trim().is_empty()
             {
                 return Err(format!(
@@ -118,9 +123,10 @@ fn load(path: &Path, allowed: &[Range<u64>]) -> Result<Vec<Patch>, String> {
                     entry.address
                 ));
             }
-            check_range(allowed, entry.address, original.len() as u64)?;
+            check_range(allowed, entry.address, patched.len() as u64)?;
             Ok(Patch {
                 address: entry.address,
+                unchecked: entry.unchecked,
                 original,
                 patched,
                 at_ms: entry.at_ms,
@@ -140,11 +146,11 @@ impl Patch {
     }
 
     pub(crate) fn apply(&self, memory: &dyn Memory, now: u64) -> Result<(), String> {
-        let mut current = vec![0u8; self.original.len()];
+        let mut current = vec![0u8; self.patched.len()];
         memory
             .read(self.address, &mut current)
             .map_err(|e| format!("patch at {:#x}: {e}", self.address))?;
-        if current != self.original {
+        if !self.unchecked && current != self.original {
             return Err(format!(
                 "patch at {:#x} expects {:02x?} but the guest holds {:02x?}",
                 self.address, self.original, current
@@ -155,7 +161,7 @@ impl Patch {
             .map_err(|e| format!("patch at {:#x}: {e}", self.address))?;
         eprintln!(
             "FUJIMOD patch: {:#x} {:02x?} -> {:02x?} at {now}: {}",
-            self.address, self.original, self.patched, self.reason
+            self.address, current, self.patched, self.reason
         );
         Ok(())
     }

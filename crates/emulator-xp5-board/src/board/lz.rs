@@ -1,7 +1,7 @@
 //! Connect the selected XP5 LZ window to the register engine.
 use fujimod_emulator_devices::graph::{ClockGate, DeviceGraph, DeviceWindow, Mapping};
 use fujimod_emulator_devices::lz_osd::Decompressor;
-use fujimod_emulator_xp5_display::lz::{AddressHigh, PlaneCodec};
+use fujimod_emulator_xp5_display::lz::{AddressHigh, selected_codec};
 use fujimod_emulator_xp5_io::gates::Gates;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ pub fn register(bus: &mut DeviceGraph, base: u64, size: u64) -> Result<(), Strin
             base,
             201,
             high,
-            Some(Box::new(PlaneCodec)),
+            Some(selected_codec()),
         )),
     )?;
     Ok(())
