@@ -36,6 +36,15 @@ const VBUS_HOST: u16 = 0x10;
 /// Power-controller register 0x0e: Type-C attach state (bit 6 sink attached,
 /// bits 15:14 orientation), read by X-T5 4.31 0x13d7450.
 const TYPE_C_REGISTER: u8 = 0x0e;
+/// The power controller's alert output: GIC INTID 121, edge-triggered. X-T5
+/// 4.31 (and X-H2 5.30, the same table) registers its handler at 0x13d60c4 from
+/// GPIO interrupt descriptor 0xbb (0x18ea918: INTID 0x79, trigger 3 = edge);
+/// the handler 0x13d5568 marks the register-cache group 1 stale, which holds
+/// register 0x0e (row 0x1c09360), and the power poll 0x13d60f8 re-reads it
+/// at 0x13d6190 (0x13d59bc, also the copy at 0x2028994). Without the alert the
+/// row keeps the value read at boot (0x0001, nothing attached), whatever is
+/// plugged in later.
+const POWER_ALERT_LINE: u32 = 121;
 
 /// How key names and dial positions reach a session's switch panel.
 pub struct PanelInputs {
@@ -247,8 +256,9 @@ impl Inputs {
     /// (connection-status bit 0), the power controller's Type-C register 0x0e
     /// reports a sink with the plug's orientation (0x4041 for CC1, 0x8041 for
     /// CC2, as an X-T5 read them with an RTL9210B enclosure; 0x0001 with
-    /// nothing attached) and the drive appears on the DWC3 host side's USB 3
-    /// port.
+    /// nothing attached; a change pulses the controller's alert line, so the
+    /// firmware re-reads it) and the drive appears on the DWC3 host side's
+    /// USB 3 port.
     pub fn usb_drive(
         &self,
         session: &mut Session,
@@ -278,7 +288,13 @@ impl Inputs {
                 session
                     .board
                     .with_device_inputs::<Spi, _>(id, |spi, _| {
-                        spi.set_part_input("power-controller", TYPE_C_REGISTER, 0xffff, type_c)
+                        spi.set_part_input_alerting(
+                            "power-controller",
+                            TYPE_C_REGISTER,
+                            0xffff,
+                            type_c,
+                            POWER_ALERT_LINE,
+                        )
                     })?;
             }
         }

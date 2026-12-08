@@ -264,6 +264,10 @@ struct State {
     generation: u64,
     last_endpoint: Option<usize>,
     last_cs_epoch: u64,
+    /// An attached part's alert output waiting to pulse its interrupt line
+    /// (see `Spi::set_part_input_alerting`).
+    #[serde(default)]
+    alert: Option<u32>,
 }
 pub struct Spi {
     base: u64,
@@ -352,6 +356,35 @@ impl Spi {
                 self.base
             )),
         }
+    }
+    /// `set_part_input`, and when the bits change the register's value, pulse
+    /// the part's alert output on interrupt `line` (one edge) at the next
+    /// advance. Returns whether the register changed. A power controller with a
+    /// Type-C port raises its alert on an attach or orientation change, so the
+    /// firmware re-reads the status it caches.
+    pub fn set_part_input_alerting(
+        &mut self,
+        part: &str,
+        register: u8,
+        mask: u16,
+        value: u16,
+        line: u32,
+    ) -> Result<bool, String> {
+        let route = self
+            .part_route(part)
+            .ok_or_else(|| format!("SPI controller {:#x} has no {part} part", self.base))?;
+        let before = self.attachments[route].endpoint.input_bits(register)?;
+        self.set_part_input(part, register, mask, value)?;
+        let changed = self.attachments[route].endpoint.input_bits(register)? != before;
+        if changed {
+            match self.state.alert {
+                Some(pending) if pending != line => {
+                    return Err("one SPI controller drives one alert line".into());
+                }
+                _ => self.state.alert = Some(line),
+            }
+        }
+        Ok(changed)
     }
     fn route(&self, route: usize) -> Result<&dyn Endpoint, String> {
         self.attachments
@@ -565,6 +598,9 @@ impl Device for Spi {
         }
     }
     fn advance(&mut self, cx: &mut Cx<'_>) {
+        if let Some(line) = self.state.alert.take() {
+            cx.pulse_irq(line);
+        }
         let Some(p) = self
             .state
             .pending
@@ -594,8 +630,12 @@ impl Device for Spi {
         self.state.rx = Some(reply);
         self.publish();
     }
-    fn next_deadline(&self, _: u64) -> Option<u64> {
-        self.state.pending.as_ref().map(|p| p.at)
+    fn next_deadline(&self, now: u64) -> Option<u64> {
+        let alert = self.state.alert.map(|_| now);
+        [self.state.pending.as_ref().map(|p| p.at), alert]
+            .into_iter()
+            .flatten()
+            .min()
     }
     fn event(&mut self, cx: &mut Cx<'_>, token: u64) {
         if self
@@ -768,6 +808,45 @@ mod tests {
         spi.event(&mut Cx::new(host, 0, 0, 6), token);
         assert_eq!(spi.save(), done);
         spi.read(&mut Cx::new(host, 0, 0, 6), BASE + 8, 4)
+    }
+    #[test]
+    fn a_changed_type_c_input_pulses_the_power_controllers_alert_once() {
+        use fujimod_emulator_devices::capability::SerialStatus;
+        let (mut spi, _, mut host) = fixture(false);
+        assert_eq!(spi.next_deadline(5), None);
+        // Nothing attached at boot, then a sink with orientation 0 (plug A).
+        spi.set_part_input("power-controller", 0x0e, 0xffff, 0x0001).unwrap();
+        assert!(spi.set_part_input_alerting("power-controller", 0x0e, 0xffff, 0x4041, 121).unwrap());
+        assert_eq!(spi.status_value(0, 0x0e).unwrap(), 0x4041);
+        assert!(host.pulses.is_empty(), "the edge waits for the device's own advance");
+        assert_eq!(spi.next_deadline(5), Some(5));
+        let saved = spi.save();
+        spi.advance(&mut Cx::new(&mut host, 0, 0, 6));
+        assert_eq!(host.pulses, [121]);
+        assert_eq!(host.irqs, [(121, true), (121, false)]);
+        assert_eq!(spi.next_deadline(5), None);
+        spi.advance(&mut Cx::new(&mut host, 0, 0, 6));
+        assert_eq!(host.pulses, [121], "one edge per change");
+        // The same value again changes nothing and raises nothing.
+        assert!(!spi.set_part_input_alerting("power-controller", 0x0e, 0xffff, 0x4041, 121).unwrap());
+        assert_eq!(spi.next_deadline(5), None);
+        // Orientation 1 (plug B), then unplugged: an edge for each change.
+        assert!(spi.set_part_input_alerting("power-controller", 0x0e, 0xffff, 0x8041, 121).unwrap());
+        spi.advance(&mut Cx::new(&mut host, 0, 0, 6));
+        assert!(spi.set_part_input_alerting("power-controller", 0x0e, 0xffff, 0x0001, 121).unwrap());
+        spi.advance(&mut Cx::new(&mut host, 0, 0, 6));
+        assert_eq!(host.pulses, [121, 121, 121]);
+        // A pending alert survives a checkpoint; a part without the register refuses.
+        let mut restored = fixture(false).0;
+        restored.set_part_input("power-controller", 0x0e, 0xffff, 0x4041).unwrap();
+        restored.restore(&saved).unwrap();
+        assert_eq!(restored.next_deadline(9), Some(9));
+        let mut fresh = RecordingHost::default();
+        restored.advance(&mut Cx::new(&mut fresh, 0, 0, 6));
+        assert_eq!(fresh.pulses, [121]);
+        assert!(spi.set_part_input_alerting("flash", 0x0e, 0xffff, 1, 121).is_err());
+        assert!(spi.set_part_input_alerting("power-controller", 0x0e, 0xffff, 0x4041, 122).is_ok());
+        assert!(spi.set_part_input_alerting("power-controller", 0x0e, 0xffff, 0x8041, 121).is_err());
     }
     #[test]
     fn physical_selects_route_calibration_writes_and_power_packets_without_caller_knowledge() {
