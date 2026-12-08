@@ -1,8 +1,94 @@
 //! XP5 USB device controller (DesignWare USB3, device side) and its indexed PHY port.
+use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::graph::DeviceWindow;
+use fujimod_emulator_devices::{Cx, Device};
 use fujimod_emulator_ip::usb::dwc3::{Config, Dwc3};
+use fujimod_emulator_ip::usb::xhci::HostConfig;
+use fujimod_emulator_xp5_io::completion_stub::CompletionStub;
 use fujimod_emulator_xp5_io::usb_phy;
 use serde::Deserialize;
+use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// The USB-C glue (lane mux, PHY handshake) next to the DWC3 core: X-T5 4.31
+/// writes `0x14` = 0x11 | flip << 2 and `0x40` low nibble 5 (lanes on) from
+/// 0x13391f8 / 0x13391a8 before its xHCI init.
+pub const GLUE_BASE: u64 = 0xffc3_0000;
+
+/// XP5 board ticks are nanoseconds: commands and transfers complete in 20 us,
+/// a SuperSpeed link trains in 20 ms, a host reset takes 1 ms.
+pub fn host_config() -> HostConfig {
+    HostConfig {
+        command_ticks: 20_000,
+        train_ticks: 20_000_000,
+        reset_ticks: 1_000_000,
+    }
+}
+
+/// The glue's completion stub, publishing its lane-mux word (bits 3:0 the
+/// `0x40` lane nibble, bit 4 the `0x14` flip, bit 8 set once written).
+pub struct LaneTap {
+    stub: CompletionStub,
+    lanes: Arc<AtomicU32>,
+}
+impl LaneTap {
+    pub fn new(stub: CompletionStub, lanes: Arc<AtomicU32>) -> Self {
+        let tap = Self { stub, lanes };
+        tap.publish();
+        tap
+    }
+    fn publish(&self) {
+        let select = self.stub.word(0x14);
+        let word = (self.stub.word(0x40) & 0xf)
+            | (select >> 2 & 1) << 4
+            | if select & 0x10 != 0 { 0x100 } else { 0 };
+        self.lanes.store(word, Ordering::Release);
+    }
+}
+impl Device for LaneTap {
+    fn name(&self) -> &'static str {
+        self.stub.name()
+    }
+    fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64 {
+        self.stub.read(cx, address, size)
+    }
+    fn write(&mut self, cx: &mut Cx<'_>, address: u64, size: u8, value: u64) {
+        self.stub.write(cx, address, size, value);
+        self.publish();
+    }
+    fn advance(&mut self, cx: &mut Cx<'_>) {
+        self.stub.advance(cx);
+    }
+    fn event(&mut self, cx: &mut Cx<'_>, token: u64) {
+        self.stub.event(cx, token);
+    }
+    fn next_deadline(&self, now: u64) -> Option<u64> {
+        self.stub.next_deadline(now)
+    }
+    fn checkpoint(&self) -> Result<Checkpoint, String> {
+        self.stub.checkpoint()
+    }
+    fn validate_checkpoint(&self, saved: &Checkpoint) -> Result<(), String> {
+        self.stub.validate_checkpoint(saved)
+    }
+    fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
+        self.stub.restore_checkpoint(saved)?;
+        self.publish();
+        Ok(())
+    }
+    fn fingerprint(&self) -> Result<Value, String> {
+        self.stub.fingerprint()
+    }
+    fn save(&self) -> Value {
+        self.stub.save()
+    }
+    fn restore(&mut self, value: &Value) -> Result<(), String> {
+        self.stub.restore(value)?;
+        self.publish();
+        Ok(())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -270,6 +270,13 @@ pub struct RunHost {
     timed_gpio: VecDeque<(u64, u64, (u8, u8, bool))>,
     hdmi_connect_at: Option<u64>,
     timed_pokes: VecDeque<(u64, u64, (u64, u32))>,
+    /// `FUJIMOD_USB_DRIVE` plug and unplug times (tick, ms, drive).
+    timed_usb: VecDeque<(u64, u64, Option<fujimod_emulator_xp5_board::session::DriveSpec>)>,
+    /// The drive on the cable (plugged), and whether it is powered: a bus-powered
+    /// drive only appears (VBUS, CC attach, link) while the camera's host side
+    /// sources VBUS, and loses power when the host closes.
+    usb_plugged: Option<fujimod_emulator_xp5_board::session::DriveSpec>,
+    usb_powered: bool,
     timed_pictures: VecDeque<(u64, u64, fujimod_emulator_session::SceneChange)>,
     watch_pcs: Vec<u64>,
     watch_writes: Vec<(u64, u64)>,
@@ -537,6 +544,13 @@ impl RunHost {
             .into_iter()
             .map(|(at_ms, write)| (millisecond_tick(at_ms), at_ms, write))
             .collect();
+        let timed_usb = match std::env::var("FUJIMOD_USB_DRIVE") {
+            Ok(text) => fujimod_emulator_xp5_board::session::usb_drive_schedule(&text)?
+                .into_iter()
+                .map(|(at_ms, drive)| (millisecond_tick(at_ms), at_ms, drive))
+                .collect(),
+            Err(_) => VecDeque::new(),
+        };
         let mut pictures = scene_changes;
         pictures.sort_by_key(|(at_ms, _)| *at_ms);
         let timed_pictures = pictures
@@ -599,6 +613,9 @@ impl RunHost {
             timed_gpio,
             hdmi_connect_at,
             timed_pokes,
+            timed_usb,
+            usb_plugged: None,
+            usb_powered: false,
             timed_pictures,
             watch_pcs,
             watch_writes,
@@ -636,6 +653,9 @@ impl RunHost {
             timed_gpio,
             hdmi_connect_at,
             timed_pokes,
+            timed_usb,
+            usb_plugged,
+            usb_powered,
             timed_pictures,
             watch_pcs,
             watch_writes,
@@ -675,6 +695,31 @@ impl RunHost {
             poke_word(&session.board, address, value)?;
             eprintln!("FUJIMOD XP5 poke: {address:#x}={value:#x} at {at_ms} ms (tick {now})");
         }
+        while timed_usb.front().is_some_and(|item| item.0 <= now) {
+            let (_, at_ms, drive) = timed_usb.pop_front().unwrap();
+            let line = match &drive {
+                Some(d) => format!("plug {} (orientation {}) {}", d.image, d.orientation, if d.gen2 { "10G" } else { "5G" }),
+                None => "unplug".into(),
+            };
+            eprintln!("FUJIMOD XP5 usb drive: {line} at {at_ms} ms (tick {now})");
+            *usb_plugged = drive;
+            if usb_plugged.is_none() && *usb_powered {
+                inputs.usb_drive(session, None)?;
+                *usb_powered = false;
+            }
+        }
+        if usb_plugged.is_some() || *usb_powered {
+            let sourcing = inputs.usb_host_sourcing(session)?;
+            let want = sourcing && usb_plugged.is_some();
+            if want != *usb_powered {
+                inputs.usb_drive(session, if want { usb_plugged.clone() } else { None })?;
+                *usb_powered = want;
+                eprintln!(
+                    "FUJIMOD XP5 usb drive: {} at tick {now}",
+                    if want { "powered (the camera sources VBUS)" } else { "unpowered (the camera's host closed)" }
+                );
+            }
+        }
         while timed_pictures.front().is_some_and(|item| item.0 <= now) {
             let (_, at_ms, change) = timed_pictures.pop_front().unwrap();
             session.change_scene(&change)?;
@@ -697,6 +742,7 @@ impl RunHost {
             *hdmi_connect_at,
             timed_gpio.front().map(|item| item.0),
             timed_pokes.front().map(|item| item.0),
+            timed_usb.front().map(|item| item.0),
             timed_pictures.front().map(|item| item.0),
             watch_after.map(|item| item.0),
             (*policy == ExecutionPolicy::Interactive

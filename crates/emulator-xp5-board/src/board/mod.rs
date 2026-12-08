@@ -942,10 +942,30 @@ pub fn register_all(
         )?;
         aperture = true;
     }
+    // The USB-C glue block publishes its lane-mux word to the DWC3 host side,
+    // whose SuperSpeed port trains only on the selected lanes.
+    let usb_lanes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     for w in windows.iter().filter(|w| {
         w.kind != "flash-storage" && !general_dma::owns(&w.kind) && !audio::owns(&w.kind)
     }) {
         match w.kind.as_str() {
+            "usb-device-controller" => {
+                bus.register(
+                    w.base,
+                    w.size,
+                    Box::new(usb::controller(w)?.with_host(usb::host_config(), usb_lanes.clone())),
+                )?;
+            }
+            "completion-stub" if w.base == usb::GLUE_BASE && w.size == 0x1000 => {
+                let options: fujimod_emulator_xp5_io::completion_stub::Options =
+                    toml::Value::Table(w.options.clone())
+                        .try_into()
+                        .map_err(|e| format!("completion stub options: {e}"))?;
+                let stub = fujimod_emulator_xp5_io::completion_stub::CompletionStub::new(
+                    w.base, w.size, options, 1000,
+                )?;
+                bus.register(w.base, w.size, Box::new(usb::LaneTap::new(stub, usb_lanes.clone())))?;
+            }
             "imaging-serial-sink"
             | "focus-actuator"
             | "iris-actuator"

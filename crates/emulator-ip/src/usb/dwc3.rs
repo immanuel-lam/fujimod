@@ -121,6 +121,14 @@ struct Saved {
 pub struct Dwc3 {
     config: Config,
     state: State,
+    /// The host side (xHCI) of the dual-role core, when the board wires one.
+    host: Option<Box<super::xhci::Xhci>>,
+    /// The Type-C glue's lane-mux word, published by the glue block.
+    lanes: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+}
+#[derive(Serialize, Deserialize)]
+struct SavedHost {
+    host: super::xhci::Xhci,
 }
 impl Dwc3 {
     pub fn new(config: Config) -> Result<Self, String> {
@@ -149,7 +157,57 @@ impl Dwc3 {
                 host: BTreeMap::new(),
                 parked: BTreeMap::new(),
             },
+            host: None,
+            lanes: None,
         })
+    }
+    /// Give the core its xHCI host side and the lane-mux word of the Type-C
+    /// glue next to it.
+    pub fn with_host(
+        mut self,
+        config: super::xhci::HostConfig,
+        lanes: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Self {
+        self.host = Some(Box::new(super::xhci::Xhci::new(config)));
+        self.lanes = Some(lanes);
+        self
+    }
+    /// Plug (Some) or unplug (None) a mass-storage drive on the USB 3 port.
+    pub fn attach_drive(
+        &mut self,
+        now: u64,
+        drive: Option<super::msc::DriveSpec>,
+    ) -> Result<(), String> {
+        self.sync_lanes();
+        self.host
+            .as_mut()
+            .ok_or("this DWC3 core has no host side")?
+            .attach(now, drive)
+    }
+    pub fn host_side(&self) -> Option<&super::xhci::Xhci> {
+        self.host.as_deref()
+    }
+    /// The host side runs with its root port powered (see `Xhci::sourcing_vbus`).
+    pub fn host_sourcing_vbus(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.sourcing_vbus())
+    }
+    fn sync_lanes(&mut self) {
+        if let (Some(host), Some(lanes)) = (&mut self.host, &self.lanes) {
+            host.set_lanes(lanes.load(std::sync::atomic::Ordering::Acquire));
+        }
+    }
+    fn host_offset(&self, address: u64, size: u8) -> Option<u32> {
+        self.host.as_ref()?;
+        let offset = u32::try_from(address.checked_sub(self.config.base)?).ok()?;
+        (size == 4
+            && offset & 3 == 0
+            && (offset < 0x2100 || super::xhci::is_host_global(offset)))
+        .then_some(offset)
+    }
+    fn update_irq(&self, cx: &mut Cx<'_>) {
+        let device = self.reg(0xc408) & (1 << 31) == 0 && self.reg(0xc40c) != 0;
+        let host = self.host.as_ref().is_some_and(|h| h.irq_level());
+        cx.set_irq(self.config.irq, device || host);
     }
     fn reg(&self, offset: u32) -> u32 {
         self.state.registers.get(&offset).copied().unwrap_or(0)
@@ -529,10 +587,7 @@ impl Dwc3 {
                 }
             }
         }
-        cx.set_irq(
-            self.config.irq,
-            self.reg(0xc408) & (1 << 31) == 0 && self.reg(0xc40c) != 0,
-        );
+        self.update_irq(cx);
         Ok(())
     }
     fn offset(&self, address: u64, size: u8) -> Option<u32> {
@@ -575,6 +630,20 @@ impl Device for Dwc3 {
         Some(self)
     }
     fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64 {
+        if let Some(offset) = self.host_offset(address, size) {
+            self.advance(cx);
+            self.sync_lanes();
+            let host = self.host.as_mut().unwrap();
+            let value = match host.read(cx, offset) {
+                Ok(value) => value,
+                Err(error) => {
+                    cx.fail(error);
+                    0
+                }
+            };
+            self.update_irq(cx);
+            return u64::from(value);
+        }
         let Some(offset) = self.offset(address, size) else {
             cx.unmodeled();
             return 0;
@@ -593,6 +662,16 @@ impl Device for Dwc3 {
         u64::from(self.reg(offset))
     }
     fn write(&mut self, cx: &mut Cx<'_>, address: u64, size: u8, value: u64) {
+        if let Some(offset) = self.host_offset(address, size) {
+            self.advance(cx);
+            self.sync_lanes();
+            let host = self.host.as_mut().unwrap();
+            if let Err(error) = host.write(cx, offset, value as u32) {
+                cx.fail(error);
+            }
+            self.update_irq(cx);
+            return;
+        }
         let Some(offset) = self.offset(address, size) else {
             cx.unmodeled();
             return;
@@ -739,15 +818,19 @@ impl Device for Dwc3 {
         if let Err(error) = result {
             cx.fail(error);
         }
-        cx.set_irq(
-            self.config.irq,
-            self.reg(0xc408) & (1 << 31) == 0 && self.reg(0xc40c) != 0,
-        );
+        self.update_irq(cx);
     }
     fn advance(&mut self, cx: &mut Cx<'_>) {
         if let Err(error) = self.advance_inner(cx) {
             cx.fail(error);
         }
+        self.sync_lanes();
+        if let Some(host) = &mut self.host
+            && let Err(error) = host.advance(cx)
+        {
+            cx.fail(error);
+        }
+        self.update_irq(cx);
     }
     fn event(&mut self, cx: &mut Cx<'_>, token: u64) {
         if token == 0 {
@@ -757,7 +840,12 @@ impl Device for Dwc3 {
         }
     }
     fn next_deadline(&self, _now: u64) -> Option<u64> {
-        self.state.pending.first().map(|p| p.at)
+        let device = self.state.pending.first().map(|p| p.at);
+        let host = self.host.as_ref().and_then(|h| h.next_deadline());
+        match (device, host) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn save(&self) -> serde_json::Value {
         serde_json::to_value(Saved {
@@ -773,20 +861,35 @@ impl Device for Dwc3 {
         Ok(())
     }
     fn checkpoint(&self) -> Result<fujimod_emulator_devices::checkpoint::Checkpoint, String> {
-        fujimod_emulator_devices::checkpoint::Checkpoint::encode(
+        let device = fujimod_emulator_devices::checkpoint::Checkpoint::encode(
             self.name(),
             &Saved {
                 config: self.config,
                 state: self.state.clone(),
             },
-        )
+        )?;
+        Ok(match &self.host {
+            Some(host) => device.with_children(vec![
+                fujimod_emulator_devices::checkpoint::Checkpoint::encode(
+                    "xhci",
+                    &SavedHost {
+                        host: (**host).clone(),
+                    },
+                )?,
+            ]),
+            None => device,
+        })
     }
     fn validate_checkpoint(
         &self,
         saved: &fujimod_emulator_devices::checkpoint::Checkpoint,
     ) -> Result<(), String> {
-        if !saved.children().is_empty() || !saved.blobs().is_empty() {
+        let children = usize::from(self.host.is_some());
+        if saved.children().len() > children || !saved.blobs().is_empty() {
             return Err("DWC3 checkpoint has unexpected parts".into());
+        }
+        if let Some(child) = saved.children().first() {
+            child.decode::<SavedHost>("xhci")?;
         }
         self.check(&saved.decode(self.name())?)
     }
@@ -795,6 +898,10 @@ impl Device for Dwc3 {
         saved: &fujimod_emulator_devices::checkpoint::Checkpoint,
     ) -> Result<(), String> {
         self.validate_checkpoint(saved)?;
+        if let Some(child) = saved.children().first() {
+            let restored: SavedHost = child.decode("xhci")?;
+            self.host = Some(Box::new(restored.host));
+        }
         let saved: Saved = saved.decode(self.name())?;
         self.state = saved.state;
         Ok(())

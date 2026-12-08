@@ -3,6 +3,7 @@ pub use crate::keys::Key;
 use fujimod_emulator_devices::xp5::pins::SharedPins;
 use fujimod_emulator_ip::usb::dwc3::{Dwc3, Reply};
 use fujimod_emulator_session::Session;
+pub use fujimod_emulator_ip::usb::msc::{DriveSpec, Transport};
 
 /// External XP5 controls retained after device construction, for the session
 /// `boot::open` returned with them. Their modeled state is checkpointed by the
@@ -32,6 +33,9 @@ pub(crate) struct UsbWiring {
 const VBUS_REGISTER: u8 = 0x12;
 const VBUS_MASK: u16 = 0x30;
 const VBUS_HOST: u16 = 0x10;
+/// Power-controller register 0x0e: Type-C attach state (bit 6 sink attached,
+/// bits 15:14 orientation), read by X-T5 4.31 0x13d7450.
+const TYPE_C_REGISTER: u8 = 0x0e;
 
 /// How key names and dial positions reach a session's switch panel.
 pub struct PanelInputs {
@@ -238,6 +242,51 @@ impl Inputs {
         self.usb_link(session, connected)
     }
 
+    /// Plug (Some) or unplug (None) a USB-C mass-storage drive while the
+    /// camera is the USB host: VBUS is the camera's own supply to the drive
+    /// (connection-status bit 0), the power controller's Type-C register 0x0e
+    /// reports a sink with the plug's orientation (0x4041 for CC1, 0x8041 for
+    /// CC2, as an X-T5 read them with an RTL9210B enclosure; 0x0001 with
+    /// nothing attached) and the drive appears on the DWC3 host side's USB 3
+    /// port.
+    pub fn usb_drive(
+        &self,
+        session: &mut Session,
+        drive: Option<fujimod_emulator_ip::usb::msc::DriveSpec>,
+    ) -> Result<(), String> {
+        use fujimod_emulator_xp5_io::{connection_status::ConnectionStatus, spi::Spi};
+        let usb = self.usb()?;
+        let plugged = drive.is_some();
+        let type_c = match &drive {
+            Some(spec) if (spec.orientation ^ u8::from(spec.cc_wrong)) == 0 => 0x4041,
+            Some(_) => 0x8041,
+            None => 0x0001,
+        };
+        if let Some(status) = usb.status {
+            session
+                .board
+                .with_device_inputs::<ConnectionStatus, _>(status, |s, _| {
+                    s.set_connected(plugged);
+                    Ok(())
+                })?;
+        }
+        for &id in &usb.serial {
+            if session
+                .board
+                .with_device::<Spi, _>(id, |spi| spi.has_part("power-controller"))?
+            {
+                session
+                    .board
+                    .with_device_inputs::<Spi, _>(id, |spi, _| {
+                        spi.set_part_input("power-controller", TYPE_C_REGISTER, 0xffff, type_c)
+                    })?;
+            }
+        }
+        session
+            .board
+            .with_device_inputs::<Dwc3, _>(usb.controller, |usb, now| usb.attach_drive(now, drive))
+    }
+
     /// Only the DWC3 data lines, without the supply or status inputs.
     pub fn usb_link(&self, session: &mut Session, connected: bool) -> Result<(), String> {
         session
@@ -266,6 +315,14 @@ impl Inputs {
             .with_device_inputs::<Dwc3, _>(self.usb()?.controller, |usb, now| {
                 usb.transaction(now, endpoint, setup, out)
             })
+    }
+
+    /// True while the camera's xHCI runs with its root port powered: the
+    /// camera then sources VBUS, which a bus-powered drive needs.
+    pub fn usb_host_sourcing(&self, session: &Session) -> Result<bool, String> {
+        session
+            .board
+            .with_device::<Dwc3, _>(self.usb()?.controller, |usb| usb.host_sourcing_vbus())
     }
 
     pub fn usb_reply(&self, session: &Session, id: u64) -> Result<Option<Reply>, String> {
@@ -360,4 +417,95 @@ impl Inputs {
             .map_err(|_| "XP5 GPIO pins poisoned")?
             .word(port))
     }
+}
+
+/// A USB drive schedule from `FUJIMOD_USB_DRIVE`:
+/// `image=PATH,plug=A|B,at_ms=N[,unplug_ms=M][,replug_ms=R][,descriptors=rtl9210|bot|uas|vendor|hub]
+/// [,speed=10g|5g][,sectors=N][,not_ready=N]`.
+/// Plug A is CC1 (orientation 0), plug B CC2 (orientation 1), the two ways an
+/// X-T5 owner plugged the same enclosure on 2026-12-07.
+pub fn usb_drive_schedule(text: &str) -> Result<Vec<(u64, Option<DriveSpec>)>, String> {
+    let mut image = None;
+    let mut orientation = None;
+    let mut at = None;
+    let mut unplug = None;
+    let mut replug = None;
+    let mut transport = Transport::BotAndUas;
+    let mut gen2 = true;
+    let mut reported_sectors = 0;
+    let mut not_ready = 0;
+    let mut cc_wrong = false;
+    let mut dead_lanes = false;
+    for item in text.split(',').filter(|i| !i.is_empty()) {
+        let (key, value) = item
+            .split_once('=')
+            .ok_or_else(|| format!("FUJIMOD_USB_DRIVE item {item} is not key=value"))?;
+        let ms = || value.parse::<u64>().map_err(|e| format!("FUJIMOD_USB_DRIVE {key}: {e}"));
+        match key {
+            "image" => image = Some(value.to_string()),
+            "plug" => {
+                orientation = Some(match value {
+                    "A" | "a" | "0" => 0,
+                    "B" | "b" | "1" => 1,
+                    _ => return Err("FUJIMOD_USB_DRIVE plug is A or B".into()),
+                })
+            }
+            "at_ms" => at = Some(ms()?),
+            "unplug_ms" => unplug = Some(ms()?),
+            "replug_ms" => replug = Some(ms()?),
+            "transport" | "descriptors" => {
+                transport = match value {
+                    "rtl9210" | "bot+uas" => Transport::BotAndUas,
+                    "bot" => Transport::Bot,
+                    "uas" => Transport::Uas,
+                    "vendor" => Transport::Vendor,
+                    "hub" => Transport::Hub,
+                    _ => return Err("FUJIMOD_USB_DRIVE descriptors is rtl9210, bot, uas, vendor or hub".into()),
+                }
+            }
+            "sectors" => reported_sectors = ms()?,
+            "not_ready" => not_ready = ms()? as u32,
+            "link" => {
+                dead_lanes = match value {
+                    "ok" => false,
+                    "dead" => true,
+                    _ => return Err("FUJIMOD_USB_DRIVE link is ok or dead".into()),
+                }
+            }
+            "cc" => {
+                cc_wrong = match value {
+                    "right" => false,
+                    "wrong" => true,
+                    _ => return Err("FUJIMOD_USB_DRIVE cc is right or wrong".into()),
+                }
+            }
+            "speed" => {
+                gen2 = match value {
+                    "10g" => true,
+                    "5g" => false,
+                    _ => return Err("FUJIMOD_USB_DRIVE speed is 10g or 5g".into()),
+                }
+            }
+            _ => return Err(format!("FUJIMOD_USB_DRIVE has no key {key}")),
+        }
+    }
+    let spec = DriveSpec {
+        image: image.ok_or("FUJIMOD_USB_DRIVE needs image=")?,
+        orientation: orientation.ok_or("FUJIMOD_USB_DRIVE needs plug=A|B")?,
+        transport,
+        gen2,
+        reported_sectors,
+        not_ready,
+        cc_wrong,
+        dead_lanes,
+    };
+    let mut schedule = vec![(at.ok_or("FUJIMOD_USB_DRIVE needs at_ms=")?, Some(spec.clone()))];
+    if let Some(unplug) = unplug {
+        schedule.push((unplug, None));
+    }
+    if let Some(replug) = replug {
+        schedule.push((replug, Some(spec)));
+    }
+    schedule.sort_by_key(|item| item.0);
+    Ok(schedule)
 }
